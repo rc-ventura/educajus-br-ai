@@ -77,21 +77,6 @@ def chat_with_agent(message: str, history: list) -> str:
             if busca:
                 response += f"\n\n📚 **Fontes encontradas:** {busca.get('hits', 0)}"
 
-            # Timings
-            pipeline = meta.get("pipeline", {}) or {}
-            redator = meta.get("redator", {}) or {}
-            professor = meta.get("professor", {}) or {}
-            if pipeline or redator or professor:
-                response += "\n\n⏱️ **Tempos (ms):**"
-                if pipeline.get("elapsed_ms") is not None:
-                    response += f"\n- Pipeline (E2E): {pipeline.get('elapsed_ms')}"
-                if busca.get("elapsed_ms") is not None:
-                    response += f"\n- Busca: {busca.get('elapsed_ms')}"
-                if redator.get("elapsed_ms") is not None:
-                    response += f"\n- Redator: {redator.get('elapsed_ms')}"
-                if professor.get("elapsed_ms") is not None:
-                    response += f"\n- Professor: {professor.get('elapsed_ms')}"
-
             triagem = meta.get("triagem", {})
             feedback = triagem.get("llm_feedback")
             if feedback:

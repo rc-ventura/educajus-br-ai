@@ -4,7 +4,13 @@ import json
 import time
 
 from core.utils.logging import get_logger
-from core.llm.client import chat_completion, DEFAULT_MODEL, DEFAULT_PROVIDER
+from core.service.client import chat_completion, DEFAULT_MODEL, DEFAULT_PROVIDER
+from core.schemas.agent_outputs import (
+    AgentAuditIssue,
+    AgentAuditResult,
+    RedatorDraft,
+)
+from pydantic import ValidationError
 
 
 _TOP_K_DEFAULT = 5
@@ -22,7 +28,72 @@ def _collapse_text(value: str, limit: int = _SUMMARY_LIMIT) -> str:
     return f"{truncated}..."
 
 
-def _llm_generate(query: str, sources: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _audit_redator_output(
+    draft: RedatorDraft,
+    used_llm: bool,
+    fallback_reason: str | None,
+) -> AgentAuditResult:
+    issues: List[AgentAuditIssue] = []
+    scores: Dict[str, float] = {}
+
+    if fallback_reason:
+        scores["draft"] = 0.7
+        issues.append(
+            AgentAuditIssue(
+                component="draft",
+                code="fallback_used",
+                severity="warn",
+                msg=f"Rascunho gerado via fallback ({fallback_reason}).",
+            )
+        )
+    else:
+        scores["draft"] = 1.0
+
+    if not draft.legal_basis:
+        scores["legal_basis"] = 0.0
+        issues.append(
+            AgentAuditIssue(
+                component="legal_basis",
+                code="missing_legal_basis",
+                severity="error",
+                msg="O rascunho não forneceu referências legais.",
+            )
+        )
+    else:
+        scores["legal_basis"] = 1.0
+        for ref in draft.legal_basis:
+            if not ref.url:
+                issues.append(
+                    AgentAuditIssue(
+                        component="legal_basis",
+                        code="missing_url",
+                        severity="warn",
+                        msg=f"Referência '{ref.label}' sem URL.",
+                    )
+                )
+                scores["legal_basis"] = 0.8
+
+    overall = 1.0
+    if any(issue.severity == "error" for issue in issues):
+        overall = 0.4
+    elif any(issue.severity == "warn" for issue in issues):
+        overall = 0.8
+
+    reasoning = (
+        "Rascunho válido e sem inconsistências críticas"
+        if overall == 1.0
+        else f"{len(issues)} apontamento(s) identificado(s) pelo audit determinístico."
+    )
+
+    return AgentAuditResult(
+        overall_score=overall,
+        component_scores=scores,
+        issues=issues,
+        reasoning=reasoning[:300],
+    )
+
+
+def _llm_generate(query: str, sources: List[Dict[str, Any]]) -> RedatorDraft:
     src_lines: List[str] = []
     for i, s in enumerate(sources, start=1):
         artigo = s.get("artigo") or s.get("id") or f"Fonte {i}"
@@ -86,18 +157,20 @@ def _llm_generate(query: str, sources: List[Dict[str, Any]]) -> Dict[str, Any]:
                 legal_basis.append({"label": label, "url": url})
             if len(legal_basis) >= 5:
                 break
-    highlights = [
-        str(x).strip() for x in (data.get("highlights") or []) if isinstance(x, str)
-    ][:6]
 
-    if not draft:
-        raise RuntimeError("empty draft")
+    highlights = data.get("highlights") or []
 
-    return {
-        "draft": draft,
-        "legal_basis": legal_basis,
-        "highlights": highlights,
-    }
+    try:
+        return RedatorDraft.model_validate(
+            {
+                "draft": draft,
+                "legal_basis": legal_basis,
+                "highlights": highlights,
+            }
+        )
+    except ValidationError as exc:
+        logger.warning("RedatorAgent: validation failed (%s)", exc)
+        raise
 
 
 def execute(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -119,12 +192,12 @@ def execute(state: Dict[str, Any]) -> Dict[str, Any]:
     top_sources = sources[: int(state.get("k") or _TOP_K_DEFAULT)]
     query = state.get("cleaned_query") or state.get("query") or ""
 
-    blocks: Dict[str, Any]
+    validated: RedatorDraft | None = None
     used_llm = False
     fallback_reason: str | None = None
     try:
         if top_sources and query:
-            blocks = _llm_generate(query, top_sources)
+            validated = _llm_generate(query, top_sources)
             used_llm = True
         else:
             raise RuntimeError("insufficient inputs for LLM")
@@ -149,12 +222,31 @@ def execute(state: Dict[str, Any]) -> Dict[str, Any]:
             if lines
             else "Não encontrei conteúdo suficiente nas fontes para compor um rascunho."
         )
-        blocks = {"draft": draft, "legal_basis": legal_basis, "highlights": lines[:6]}
+        try:
+            validated = RedatorDraft.model_validate(
+                {
+                    "draft": draft,
+                    "legal_basis": legal_basis,
+                    "highlights": lines[:6],
+                }
+            )
+        except ValidationError as exc:
+            logger.error("RedatorAgent: fallback validation failed (%s)", exc)
+            # Fallback
+            validated = RedatorDraft(
+                draft=draft,
+                legal_basis=[
+                    {"label": lb.get("label", "Fonte"), "url": lb.get("url", "")}
+                    for lb in legal_basis[:5]
+                ],
+                highlights=[str(h).strip() for h in lines[:6] if str(h).strip()],
+            )
 
     meta = dict(state.get("meta", {}))
     if not used_llm and fallback_reason is None:
         fallback_reason = "LLM not attempted"
     elapsed_ms = int((time.time() - start_ts) * 1000)
+    elapsed_s = elapsed_ms / 1000.0
     meta["redator"] = {
         "model": DEFAULT_MODEL if used_llm else "heuristic",
         "used_llm": used_llm,
@@ -162,19 +254,38 @@ def execute(state: Dict[str, Any]) -> Dict[str, Any]:
         "mode": "draft",
         "elapsed_ms": elapsed_ms,
     }
-    state.update({"blocks": blocks, "meta": meta})
+    state.update({"blocks": validated.as_dict(), "meta": meta})
     logger.info(
-        "RedatorAgent: produced draft(len=%d) legal_basis=%d (llm=%s, reason=%s) elapsed=%dms",
-        len(str(blocks.get("draft", ""))),
-        len(blocks.get("legal_basis", []) or []),
+        "RedatorAgent: produced draft(len=%d) legal_basis=%d (llm=%s, reason=%s) elapsed=%.2fs",
+        len(validated.draft),
+        len(validated.legal_basis),
         str(used_llm),
         meta.get("redator", {}).get("fallback_reason"),
-        meta.get("redator", {}).get("elapsed_ms", -1),
+        elapsed_s,
     )
-    preview = str(blocks.get("draft", ""))
+    preview = validated.draft
     logger.info("=== RedatorAgent DRAFT BEGIN (len=%d) ===", len(preview))
     logger.info("%s", preview[:800])
     if len(preview) > 800:
         logger.info("[truncated %d chars]", len(preview) - 800)
     logger.info("=== RedatorAgent DRAFT END ===")
+
+    audit_start = time.time()
+    audit_result = _audit_redator_output(validated, used_llm, fallback_reason)
+    audit_elapsed_ms = int((time.time() - audit_start) * 1000)
+    audit_payload = {
+        **audit_result.as_dict(),
+        "elapsed_ms": audit_elapsed_ms,
+        "model": "deterministic",
+        "provider": "internal",
+    }
+    auditor_meta = dict(meta.get("auditor", {}))
+    auditor_meta["redator"] = audit_payload
+    meta["auditor"] = auditor_meta
+    state["meta"] = meta
+    logger.info(
+        "Auditor(Redator): overall=%.3f issues=%s",
+        audit_payload.get("overall_score", 0.0),
+        json.dumps(audit_payload.get("issues", []), ensure_ascii=False),
+    )
     return state

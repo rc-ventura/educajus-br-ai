@@ -4,7 +4,7 @@ import time
 import json
 
 from core.utils.logging import get_logger
-from core.llm.client import chat_completion, DEFAULT_MODEL, DEFAULT_PROVIDER
+from core.service.client import chat_completion, DEFAULT_MODEL, DEFAULT_PROVIDER
 
 try:
     from core.guardrails import style as guard_style
@@ -68,7 +68,7 @@ def _llm_refine(blocks: Dict[str, Any], query: str) -> Dict[str, Any]:
         model=DEFAULT_MODEL,
         provider=DEFAULT_PROVIDER,
         temperature=0.0,
-        max_tokens=600,
+        max_tokens=900,
         response_format={"type": "json_object"},
     )
 
@@ -162,7 +162,16 @@ def execute(state: Dict[str, Any]) -> Dict[str, Any]:
         refined = _llm_refine(blocks, query)
         used_llm = True
     except Exception:
-        refined = blocks
+        # Fallback: reutilizar o rascunho como summary e preservar bases legais
+        refined = {
+            "summary": blocks.get("summary") or blocks.get("draft", ""),
+            "steps": blocks.get("steps") or [],
+            "legal_basis": blocks.get("legal_basis") or [],
+            "quiz": blocks.get("quiz") or [],
+            "glossary": blocks.get("glossary") or [],
+            "follow_ups": blocks.get("follow_ups") or [],
+            "extra_references": blocks.get("extra_references") or [],
+        }
         fallback_reason = "LLM failure"
 
     # Apply optional guardrail after refinement
@@ -178,6 +187,7 @@ def execute(state: Dict[str, Any]) -> Dict[str, Any]:
     if not used_llm and fallback_reason is None:
         fallback_reason = "LLM not attempted"
     elapsed_ms = int((time.time() - start_ts) * 1000)
+    elapsed_s = elapsed_ms / 1000.0
     meta["professor"] = {
         "model": DEFAULT_MODEL if used_llm else "pass_through",
         "used_llm": used_llm,
@@ -189,10 +199,10 @@ def execute(state: Dict[str, Any]) -> Dict[str, Any]:
 
     state.update({"blocks": refined, "meta": meta})
     logger.info(
-        "ProfessorAgent: revised (llm=%s, reason=%s) elapsed=%dms",
+        "ProfessorAgent: revised (llm=%s, reason=%s) elapsed=%.2fs",
         str(used_llm),
         meta.get("professor", {}).get("fallback_reason"),
-        elapsed_ms,
+        elapsed_s,
     )
     try:
         if draft_in:

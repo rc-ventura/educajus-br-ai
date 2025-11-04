@@ -90,6 +90,7 @@ def execute(state: Dict[str, Any]) -> Dict[str, Any]:
             )
 
     elapsed_ms = int((time.time() - start_ts) * 1000)
+    elapsed_s = elapsed_ms / 1000.0
     meta = dict(state.get("meta", {}))
     meta["busca"] = {
         "k": k,
@@ -101,5 +102,5 @@ def execute(state: Dict[str, Any]) -> Dict[str, Any]:
         "elapsed_ms": elapsed_ms,
     }
     state.update({"sources": results, "meta": meta})
-    logger.info("BuscaAgent: hits=%d elapsed=%dms", len(results), elapsed_ms)
+    logger.info("BuscaAgent: hits=%d elapsed=%.2fs", len(results), elapsed_s)
     return state

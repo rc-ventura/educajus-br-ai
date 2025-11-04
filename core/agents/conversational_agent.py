@@ -264,7 +264,68 @@ Respond with ONLY the category name, nothing else."""
         if blocks.get("legal_basis"):
             parts.append("\n**Base legal:**")
             for ref in blocks["legal_basis"][:3]:  # Limit to top 3
-                parts.append(f"- {ref.get('label', 'Referência')}")
+                if isinstance(ref, dict):
+                    label = str(ref.get("label", "")).strip() or "Referência"
+                    url = str(ref.get("url", "")).strip()
+                    if url:
+                        parts.append(f"- {label} ({url})")
+                    else:
+                        parts.append(f"- {label}")
+                else:
+                    parts.append(f"- {ref}")
+
+        # Follow-ups
+        follow_ups = [
+            str(item).strip()
+            for item in (blocks.get("follow_ups") or [])
+            if str(item).strip()
+        ]
+        if follow_ups:
+            parts.append("\n**Perguntas para aprofundar:**")
+            for fu in follow_ups:
+                parts.append(f"- {fu}")
+
+        # Quiz (Q&A)
+        quiz_entries = []
+        for entry in blocks.get("quiz") or []:
+            if isinstance(entry, dict):
+                q = str(entry.get("q", "")).strip()
+                a = str(entry.get("a", "")).strip()
+                if q and a:
+                    quiz_entries.append((q, a))
+        if quiz_entries:
+            parts.append("\n**Quiz rápido:**")
+            for idx, (q, a) in enumerate(quiz_entries, start=1):
+                parts.append(f"{idx}. {q}")
+                parts.append(f"   - Resposta: {a}")
+
+        # Glossary
+        gloss_entries = []
+        for entry in blocks.get("glossary") or []:
+            if isinstance(entry, dict):
+                term = str(entry.get("term", "")).strip()
+                definition = str(entry.get("def", "")).strip()
+                if term and definition:
+                    gloss_entries.append((term, definition))
+        if gloss_entries:
+            parts.append("\n**Glossário:**")
+            for term, definition in gloss_entries:
+                parts.append(f"- {term}: {definition}")
+
+        # Extra references
+        extra_entries = []
+        for entry in blocks.get("extra_references") or []:
+            if isinstance(entry, dict):
+                label = str(entry.get("label", "")).strip() or "Referência"
+                url = str(entry.get("url", "")).strip()
+                extra_entries.append((label, url))
+        if extra_entries:
+            parts.append("\n**Leituras adicionais:**")
+            for label, url in extra_entries:
+                if url:
+                    parts.append(f"- {label} ({url})")
+                else:
+                    parts.append(f"- {label}")
 
         return "\n".join(parts)
 

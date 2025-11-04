@@ -1,235 +1,174 @@
 from __future__ import annotations
 from typing import Any, Dict, List
 import os
+import json
+import time
 
-from openai import OpenAI
+from core.service.client import chat_completion, DEFAULT_PROVIDER
 from core.utils.logging import get_logger
+from core.schemas.agent_outputs import AgentAuditResult
+
 
 logger = get_logger(__name__)
 
+# Prefer a stronger model for auditing; override via AUDITOR_MODEL
+AUDITOR_MODEL = os.getenv("AUDITOR_MODEL", os.getenv("LLM_AUDITOR_MODEL", "gpt-4o"))
+AUDITOR_PROVIDER = os.getenv("AUDITOR_PROVIDER", DEFAULT_PROVIDER)
+
 
 def execute(state: Dict[str, Any]) -> Dict[str, Any]:
-    """Auditor agent: comprehensive validation of generated content.
+    """LLM Auditor for Professor output (advisory, score only).
 
-    Validates:
-    1. Query-response alignment
-    2. Citation accuracy (sources match)
-    3. Legal advice detection (educational vs personalized)
-    4. Overall quality score
-
-    Short-circuits if triagem or busca blocked the query.
+    - Inputs: query, blocks (Professor output), sources (for grounding).
+    - Output: meta['auditor'] with overall score, per-component scores and issues.
+    - Behavior: logs compact summary; no blocking, no UI changes.
     """
-    # Short-circuit if already blocked
-    blocks = state.get("blocks", {})
-    if (
-        blocks.get("error_pii")
-        or blocks.get("error_scope")
-        or blocks.get("error_insufficient_sources")
+    blocks = state.get("blocks", {}) or {}
+    if not isinstance(blocks, dict) or not blocks:
+        return state
+
+    # Short-circuit if the pipeline has already blocked earlier
+    if any(
+        state.get("blocks", {}).get(k)
+        for k in ("error_pii", "error_scope", "error_insufficient_sources")
     ):
         return state
 
-    query = state.get("cleaned_query", "")
-    sources = state.get("sources", [])
-    content_blocks = state.get("blocks", {})
+    query = state.get("cleaned_query") or state.get("query") or ""
+    sources = state.get("sources", []) or []
 
-    # Initialize validation results
-    validation_results = {
-        "is_valid": True,
-        "alignment_score": 1.0,
-        "citations_valid": True,
-        "is_educational": True,
-        "issues": [],
-    }
+    start_ts = time.time()
+    audit_json = _audit_with_llm(query=query, blocks=blocks, sources=sources)
+    elapsed_ms = int((time.time() - start_ts) * 1000)
 
-    # 1. Check alignment between query and response
-    alignment_score = _check_alignment(query, content_blocks.get("summary", ""))
-    validation_results["alignment_score"] = alignment_score
-
-    if alignment_score < 0.7:
-        validation_results["is_valid"] = False
-        validation_results["issues"].append(
-            f"Low alignment score: {alignment_score:.2f}"
-        )
-
-    # 2. Validate citations are in sources
-    citations_valid = _validate_citations(
-        content_blocks.get("legal_basis", []), sources
-    )
-    validation_results["citations_valid"] = citations_valid
-
-    if not citations_valid:
-        validation_results["is_valid"] = False
-        validation_results["issues"].append("Citations not found in sources")
-
-    # 3. Check for legal advice (should be educational only)
-    is_educational = _check_educational_tone(query, content_blocks.get("summary", ""))
-    validation_results["is_educational"] = is_educational
-
-    if not is_educational:
-        validation_results["is_valid"] = False
-        validation_results["issues"].append(
-            "Content contains personalized legal advice"
-        )
-
-    # Update metadata
+    # Persist in meta, preserving previous stages (e.g., 'redator')
     meta = dict(state.get("meta", {}))
-    meta["auditor"] = validation_results
-    state.update({"meta": meta})
+    auditor_meta = dict(meta.get("auditor", {}))
+    auditor_meta["professor"] = {
+        **audit_json,
+        "elapsed_ms": elapsed_ms,
+        "model": AUDITOR_MODEL,
+        "provider": AUDITOR_PROVIDER,
+    }
+    meta["auditor"] = auditor_meta
+    state["meta"] = meta
 
+    # Log compact summary
+    overall = audit_json.get("overall_score")
+    component_scores = audit_json.get("component_scores") or {}
+    issues = audit_json.get("issues") or []
+    reasoning = audit_json.get("reasoning") or ""
     logger.info(
-        f"Auditor validation: valid={validation_results['is_valid']}, issues={len(validation_results['issues'])}"
+        "Auditor(Professor): overall=%.3f scores=%s issues=%s reasoning=%s elapsed=%dms",
+        float(overall) if isinstance(overall, (int, float)) else -1.0,
+        json.dumps(component_scores, ensure_ascii=False),
+        json.dumps(issues, ensure_ascii=False),
+        reasoning[:300],
+        elapsed_ms,
     )
 
     return state
 
 
-def _check_alignment(query: str, response: str) -> float:
-    """Check if response aligns with query using LLM.
+def _audit_with_llm(
+    *, query: str, blocks: Dict[str, Any], sources: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Call LLM to score Professor output. Returns a strict JSON dict.
 
-    Returns alignment score 0.0-1.0
+    Expected JSON schema:
+    {
+      "overall_score": float 0..1,
+      "component_scores": {
+        "summary": float, "steps": float, "legal_basis": float,
+        "quiz": float, "glossary": float, "follow_ups": float, "extra_references": float
+      },
+      "issues": [ {"component": str, "code": str, "severity": "info|warn|error", "msg": str } ],
+      "reasoning": str
+    }
     """
-    if not query or not response:
-        return 0.0
+    # Compact sources (top 3 snippets) to help the model detect hallucinations
+    snippets: List[str] = []
+    for s in (sources or [])[:3]:
+        artigo = str(s.get("artigo") or s.get("id") or "?")
+        txt = str(s.get("texto") or s.get("snippet") or "").strip().replace("\n", " ")
+        if txt:
+            snippets.append(f"{artigo}: {txt[:480]}")
 
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        logger.warning("OpenAI API key not available, skipping alignment check")
-        return 1.0  # Assume valid if can't check
-
-    try:
-        client = OpenAI(api_key=api_key)
-
-        prompt = f"""Avalie se a resposta está alinhada com a pergunta do usuário.
-
-Pergunta: "{query}"
-
-Resposta: "{response}"
-
-Retorne apenas um número de 0.0 a 1.0 indicando o alinhamento:
-- 1.0 = perfeitamente alinhado
-- 0.7-0.9 = bem alinhado
-- 0.4-0.6 = parcialmente alinhado
-- 0.0-0.3 = não alinhado
-
-Responda apenas com o número."""
-
-        response_llm = client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": "You are a quality evaluator."},
-                {"role": "user", "content": prompt},
+    user = {
+        "query": query,
+        "blocks": {
+            "summary": blocks.get("summary"),
+            "steps": blocks.get("steps"),
+            "legal_basis": blocks.get("legal_basis"),
+            "quiz": blocks.get("quiz"),
+            "glossary": blocks.get("glossary"),
+            "follow_ups": blocks.get("follow_ups"),
+            "extra_references": blocks.get("extra_references"),
+        },
+        "source_snippets": snippets,
+        "required_schema": {
+            "overall_score": "float between 0 and 1 (higher is better)",
+            "component_scores": {
+                "summary": "float",
+                "steps": "float",
+                "legal_basis": "float",
+                "quiz": "float",
+                "glossary": "float",
+                "follow_ups": "float",
+                "extra_references": "float",
+            },
+            "issues": [
+                {
+                    "component": "string (summary|steps|legal_basis|quiz|glossary|follow_ups|extra_references)",
+                    "code": "string identifier",
+                    "severity": "info|warn|error",
+                    "msg": "string describing the finding",
+                }
             ],
-            temperature=0,
-            max_tokens=10,
-        )
+            "reasoning": "string <= 300 chars",
+        },
+    }
 
-        score_text = (response_llm.choices[0].message.content or "1.0").strip()
-        score = float(score_text)
-        return max(0.0, min(1.0, score))
-
-    except Exception as e:
-        logger.error(f"Alignment check failed: {e}")
-        return 1.0  # Assume valid on error
-
-
-def _validate_citations(legal_basis: List[Dict], sources: List[Dict]) -> bool:
-    """Validate that cited articles are present in retrieved sources."""
-    if not legal_basis:
-        return True  # No citations to validate
-
-    if not sources:
-        return False  # Has citations but no sources
-
-    # Extract article numbers from legal_basis
-    cited_articles = set()
-    for citation in legal_basis:
-        label = citation.get("label", "")
-        # Extract article numbers (e.g., "Art. 49" -> "49")
-        import re
-
-        matches = re.findall(r"Art\.?\s*(\d+)", label, re.IGNORECASE)
-        cited_articles.update(matches)
-
-    # Extract article numbers from sources
-    source_articles = set()
-    for source in sources:
-        artigo = source.get("artigo", "")
-        if artigo:
-            source_articles.add(str(artigo))
-
-    # Check if all cited articles are in sources
-    if cited_articles and not cited_articles.issubset(source_articles):
-        missing = cited_articles - source_articles
-        logger.warning(f"Citations not in sources: {missing}")
-        return False
-
-    return True
-
-
-def _check_educational_tone(query: str, response: str) -> bool:
-    """Check if content is educational vs personalized legal advice.
-
-    Returns True if educational, False if personalized advice.
-    """
-    if not response:
-        return True
-
-    # Quick heuristic check for high-risk patterns
-    high_risk_patterns = [
-        r"\bvocê deve processar\b",
-        r"\brecomendo que (processe|acione)\b",
-        r"\bmeu conselho é\b",
-        r"\baconselho (você |que )?a?\b",
-        r"\bentre com processo\b",
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an expert legal educational content auditor. "
+                "Evaluate the Agent's output for hallucinations and quality. "
+                "Return STRICT JSON ONLY following exactly this schema: {overall_score: float 0..1, component_scores: {summary: float, steps: float, legal_basis: float, quiz: float, glossary: float, follow_ups: float, extra_references: float}, issues: [{component: string, code: string, severity: one of info|warn|error, msg: string}], reasoning: string <= 300 chars}. "
+                "If you have no issues, return an empty list []. Ensure all floats are between 0 and 1 with at most 3 decimals."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                "Evaluate this object and produce STRICT JSON only, no extra text.\n\n"
+                + json.dumps(user, ensure_ascii=False)
+            ),
+        },
     ]
 
-    import re
-
-    response_lower = response.lower()
-    for pattern in high_risk_patterns:
-        if re.search(pattern, response_lower, re.IGNORECASE):
-            logger.warning(f"Detected advice pattern: {pattern}")
-            return False
-
-    # If no obvious patterns, use LLM for deeper analysis
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        return True  # Assume educational if can't check
+    raw = chat_completion(
+        messages,
+        model=AUDITOR_MODEL,
+        provider=AUDITOR_PROVIDER,
+        temperature=0.0,
+        max_tokens=500,
+        response_format={"type": "json_object"},
+    )
 
     try:
-        client = OpenAI(api_key=api_key)
-
-        prompt = f"""Classifique o conteúdo como "educational" ou "advice".
-
-Pergunta: "{query}"
-
-Resposta: "{response}"
-
-Educational: Explica direitos gerais, procedimentos, leis (OK)
-Advice: Recomenda ações específicas para o caso do usuário (NÃO OK)
-
-Responda apenas: educational ou advice"""
-
-        response_llm = client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": "You are a legal compliance classifier."},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0,
-            max_tokens=10,
+        return AgentAuditResult.model_validate_json(raw).as_dict()
+    except Exception as exc:
+        logger.warning("Auditor: validation failed (%s). Raw: %s", exc, raw[:400])
+        fallback = AgentAuditResult(
+            issues=[
+                {
+                    "component": "summary",
+                    "code": "PARSE_FAIL",
+                    "severity": "warn",
+                    "msg": str(exc),
+                }
+            ]
         )
-
-        classification = (
-            (response_llm.choices[0].message.content or "educational").strip().lower()
-        )
-        is_educational = "educational" in classification
-
-        if not is_educational:
-            logger.warning(f"Content classified as advice: {classification}")
-
-        return is_educational
-
-    except Exception as e:
-        logger.error(f"Educational tone check failed: {e}")
-        return True  # Assume educational on error
+        return fallback.as_dict()
