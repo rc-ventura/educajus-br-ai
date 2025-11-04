@@ -68,7 +68,7 @@ def _llm_refine(blocks: Dict[str, Any], query: str) -> Dict[str, Any]:
         model=DEFAULT_MODEL,
         provider=DEFAULT_PROVIDER,
         temperature=0.0,
-        max_tokens=900,
+        max_tokens=900,  # 600
         response_format={"type": "json_object"},
     )
 
